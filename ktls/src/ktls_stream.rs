@@ -34,7 +34,9 @@ where
             inner,
             write_closed: false,
             read_closed: false,
-            drained: drained.map(|drained| (0, drained)),
+            drained: drained
+                .filter(|d| !d.is_empty())
+                .map(|drained| (0, drained)),
         }
     }
 
