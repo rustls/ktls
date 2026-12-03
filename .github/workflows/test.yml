@@ -27,6 +27,8 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: just,cargo-llvm-cov,cargo-nextest
+      - name: Load tls kernel module
+        run: sudo modprobe tls
       - name: Run tests
         run: |
           cd ${{ github.workspace }}
