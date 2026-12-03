@@ -967,3 +967,42 @@ async fn shutdown_retries_close_notify_when_send_buffer_full() {
 
     jh.await.unwrap();
 }
+
+struct SliceIo<'a>(&'a [u8]);
+
+impl AsRawFd for SliceIo<'_> {
+    fn as_raw_fd(&self) -> RawFd {
+        -1
+    }
+}
+
+impl AsyncRead for SliceIo<'_> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> task::Poll<io::Result<()>> {
+        let n = std::cmp::min(buf.remaining(), self.0.len());
+        buf.put_slice(&self.0[..n]);
+        self.0 = &self.0[n..];
+        task::Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncReadReady for SliceIo<'_> {
+    fn poll_read_ready(&self, _cx: &mut task::Context<'_>) -> task::Poll<io::Result<()>> {
+        task::Poll::Ready(Ok(()))
+    }
+}
+
+#[tokio::test]
+async fn into_raw_returns_only_unread_drained_bytes() {
+    let mut stream = ktls::KtlsStream::new(SliceIo(b""), Some(b"0123456789".to_vec()));
+    let mut buf = [0u8; 3];
+    stream
+        .read_exact(&mut buf)
+        .await
+        .unwrap();
+    assert_eq!(&buf, b"012");
+    assert_eq!(stream.into_raw().0.as_deref(), Some(b"3456789".as_slice()));
+}

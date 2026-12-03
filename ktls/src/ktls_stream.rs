@@ -40,7 +40,13 @@ where
 
     /// Return the drained data + the original I/O
     pub fn into_raw(self) -> (Option<Vec<u8>>, IO) {
-        (self.drained.map(|(_, drained)| drained), self.inner)
+        let drained = self
+            .drained
+            .map(|(drain_index, mut drained)| {
+                drained.drain(..drain_index);
+                drained
+            });
+        (drained, self.inner)
     }
 
     /// Returns a reference to the original I/O
