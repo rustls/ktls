@@ -967,3 +967,85 @@ async fn shutdown_retries_close_notify_when_send_buffer_full() {
 
     jh.await.unwrap();
 }
+
+struct SliceIo<'a>(&'a [u8]);
+
+impl AsRawFd for SliceIo<'_> {
+    fn as_raw_fd(&self) -> RawFd {
+        -1
+    }
+}
+
+impl AsyncRead for SliceIo<'_> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> task::Poll<io::Result<()>> {
+        let n = std::cmp::min(buf.remaining(), self.0.len());
+        buf.put_slice(&self.0[..n]);
+        self.0 = &self.0[n..];
+        task::Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncReadReady for SliceIo<'_> {
+    fn poll_read_ready(&self, _cx: &mut task::Context<'_>) -> task::Poll<io::Result<()>> {
+        task::Poll::Ready(Ok(()))
+    }
+}
+
+#[tokio::test]
+async fn drained_reads_in_small_chunks_without_truncation() {
+    for chunk_size in [1, 2, 3, 4, 5, 10, 16] {
+        let mut stream = ktls::KtlsStream::new(SliceIo(b"tail"), Some(b"0123456789".to_vec()));
+        let mut out = Vec::new();
+        let mut buf = vec![0u8; chunk_size];
+        while out.len() < 14 {
+            let n = stream.read(&mut buf).await.unwrap();
+            assert!(n > 0);
+            out.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(out, b"0123456789tail", "chunk_size={chunk_size}");
+        assert_eq!(stream.into_raw().0, None);
+    }
+}
+
+#[tokio::test]
+async fn empty_drained_falls_through_to_inner() {
+    assert_eq!(
+        ktls::KtlsStream::new(SliceIo(b""), Some(Vec::new()))
+            .into_raw()
+            .0,
+        None
+    );
+
+    let mut stream = ktls::KtlsStream::new(SliceIo(b"hello"), Some(Vec::new()));
+    let mut buf = [0u8; 5];
+    stream
+        .read_exact(&mut buf)
+        .await
+        .unwrap();
+    assert_eq!(&buf, b"hello");
+}
+
+#[tokio::test]
+async fn into_raw_returns_only_unread_drained_bytes() {
+    assert_eq!(
+        ktls::KtlsStream::new(SliceIo(b""), Some(b"0123456789".to_vec()))
+            .into_raw()
+            .0
+            .as_deref(),
+        Some(b"0123456789".as_slice())
+    );
+
+    let mut stream = ktls::KtlsStream::new(SliceIo(b""), Some(b"0123456789".to_vec()));
+    assert_eq!(stream.read(&mut []).await.unwrap(), 0);
+    let mut buf = [0u8; 3];
+    stream
+        .read_exact(&mut buf)
+        .await
+        .unwrap();
+    assert_eq!(&buf, b"012");
+    assert_eq!(stream.into_raw().0.as_deref(), Some(b"3456789".as_slice()));
+}

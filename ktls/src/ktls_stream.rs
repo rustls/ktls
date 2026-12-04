@@ -11,6 +11,45 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use crate::ffi::send_close_notify;
 use crate::{AsyncReadReady, AsyncWriteReady};
 
+struct DrainedBufInner {
+    buf: Vec<u8>,
+    /// Invariant: always `< buf.len()`.
+    pos: usize,
+}
+
+struct DrainedBuf(Option<DrainedBufInner>);
+
+impl DrainedBuf {
+    fn new(buf: Option<Vec<u8>>) -> Self {
+        Self(
+            buf.filter(|b| !b.is_empty())
+                .map(|buf| DrainedBufInner { buf, pos: 0 }),
+        )
+    }
+
+    /// Copies as many unread bytes as fit into `dst`, returning how many were copied.
+    fn read_into(&mut self, dst: &mut ReadBuf<'_>) -> usize {
+        let Some(inner) = self.0.as_mut() else {
+            return 0;
+        };
+        let remaining = &inner.buf[inner.pos..];
+        let len = std::cmp::min(dst.remaining(), remaining.len());
+        dst.put_slice(&remaining[..len]);
+        inner.pos += len;
+        if inner.pos >= inner.buf.len() {
+            self.0 = None;
+        }
+        len
+    }
+
+    fn into_vec(self) -> Option<Vec<u8>> {
+        self.0.map(|mut inner| {
+            inner.buf.drain(..inner.pos);
+            inner.buf
+        })
+    }
+}
+
 // A wrapper around `IO` that sends a `close_notify` when shut down or dropped.
 pin_project_lite::pin_project! {
     pub struct KtlsStream<IO>
@@ -21,7 +60,7 @@ pin_project_lite::pin_project! {
         inner: IO,
         write_closed: bool,
         read_closed: bool,
-        drained: Option<(usize, Vec<u8>)>,
+        drained: DrainedBuf,
     }
 }
 
@@ -34,13 +73,13 @@ where
             inner,
             write_closed: false,
             read_closed: false,
-            drained: drained.map(|drained| (0, drained)),
+            drained: DrainedBuf::new(drained),
         }
     }
 
-    /// Return the drained data + the original I/O
+    /// Return any unread drained data and the original I/O
     pub fn into_raw(self) -> (Option<Vec<u8>>, IO) {
-        (self.drained.map(|(_, drained)| drained), self.inner)
+        (self.drained.into_vec(), self.inner)
     }
 
     /// Returns a reference to the original I/O
@@ -92,21 +131,9 @@ where
 
         let mut this = self.project();
 
-        if let Some((drain_index, drained)) = this.drained.as_mut() {
-            let drained = &drained[*drain_index..];
-            let len = std::cmp::min(buf.remaining(), drained.len());
-
-            tracing::trace!(%len, "KtlsStream::poll_read, can take from drain");
-            buf.put_slice(&drained[..len]);
-
-            *drain_index += len;
-            if *drain_index >= drained.len() {
-                tracing::trace!("KtlsStream::poll_read, done draining");
-                *this.drained = None;
-            }
-            cx.waker().wake_by_ref();
-
-            tracing::trace!("KtlsStream::poll_read, returning after drain");
+        let len = this.drained.read_into(buf);
+        if len > 0 {
+            tracing::trace!(%len, "KtlsStream::poll_read, took from drain");
             return task::Poll::Ready(Ok(()));
         }
 
